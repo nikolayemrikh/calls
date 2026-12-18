@@ -13,13 +13,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
-
-      - name: Build and push image
+      - name: Build image
         run: |
           docker build -t ${{ secrets.DOCKER_USERNAME }}/calls-app:latest \
             --build-arg VITE_TURN_SERVER_HOST=${{ secrets.TURN_SERVER_HOST }} \
@@ -30,7 +24,22 @@ jobs:
             --build-arg VITE_PEERJS_SERVER_HOST=${{ secrets.PEERJS_SERVER_HOST }} \
             --build-arg VITE_PEERJS_SERVER_PORT=${{ secrets.PEERJS_SERVER_PORT }} \
             .
-          docker push ${{ secrets.DOCKER_USERNAME }}/calls-app:latest
+
+      - name: Save image
+        run: |
+          mkdir -p deploy
+          docker save ${{ secrets.DOCKER_USERNAME }}/calls-app:latest | gzip > deploy/calls-app.tar.gz
+
+      - name: Copy image to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          port: ${{ secrets.SERVER_PORT }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: deploy/calls-app.tar.gz
+          target: /tmp/calls-app-deploy
+          strip_components: 1
 
       - name: Deploy to server
         uses: appleboy/ssh-action@v0.1.10
@@ -41,8 +50,8 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
             set -e
-            echo ${{ secrets.DOCKER_ACCESS_TOKEN }} | docker login -u ${{ secrets.DOCKER_USERNAME }} --password-stdin
-            docker pull ${{ secrets.DOCKER_USERNAME }}/calls-app:latest
+            gunzip -c /tmp/calls-app-deploy/calls-app.tar.gz | docker load
+            rm -rf /tmp/calls-app-deploy
             cd ~/towers
             docker compose up -d --force-recreate calls-app
             docker image prune -f
