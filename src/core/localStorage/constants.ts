@@ -10,4 +10,5 @@ export const ELocalStorageKey = {
   MicrophoneEnabled: 'microphone_enabled',
   AudioInputDeviceId: 'audio_input_device_id',
   AudioOutputDeviceId: 'audio_output_device_id',
+  PeerToken: 'peer_token',
 } as const;

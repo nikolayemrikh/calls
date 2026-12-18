@@ -1,4 +1,5 @@
 import { SettingsDialog } from '@app/components/SettingsDialog';
+import { ETestId } from '@app/constant/testIds';
 import { ELocalStorageKey } from '@app/core/localStorage/constants';
 import { EMediaErrorKind, EMediaKind } from '@app/core/media/enums';
 import { getDefaultAudioOutputDeviceId } from '@app/core/media/getDefaultAudioOutputDeviceId';
@@ -7,16 +8,15 @@ import { getMediaErrorMessage } from '@app/core/media/getMediaErrorMessage';
 import { getUserMedia } from '@app/core/media/getUserMedia';
 import { playMediaElement } from '@app/core/media/playMediaElement';
 import { useAudioDevices } from '@app/core/media/useAudioDevices';
-import { getPeerId } from '@app/core/peer/getPeerId';
-import { getRTCConfig } from '@app/core/peer/getRTCConfig';
 import { getUsernameFromPeerId } from '@app/core/peer/getUsernameFromPeerId';
+import { useMediaCall } from '@app/core/peer/useMediaCall';
 import { Mic, MicOff, Settings } from '@mui/icons-material';
 import { Button, Card, Stack, Typography } from '@mui/material';
 import { captureException } from '@sentry/react';
 import copy from 'copy-to-clipboard';
-import Peer, { MediaConnection } from 'peerjs';
 import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
+import { P, match } from 'ts-pattern';
 import { v7 as uuid } from 'uuid';
 
 const PAGE_PREFIX = 'peer-audio-chat';
@@ -33,54 +33,42 @@ export const PeerAudio: FC = () => {
     return randomUsername;
   }, []);
 
-  const [peer, setPeer] = useState<Peer | null>(null);
-
-  const [isOtherUserConnected, setIsOtherUserConnected] = useState(false);
   const audioRef = useRef<HTMLAudioElement>(null);
 
-  const activeConnectionRef = useRef<MediaConnection | null>(null);
-  const [otherUserName, setOtherUserName] = useState<string | null>(null);
+  const handleRemoteStream = useCallback(async (stream: MediaStream) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.srcObject = stream;
+    const isPlaying = await playMediaElement(audio);
+    if (audio.srcObject !== stream) return;
+    setIsPlaybackBlocked(!isPlaying);
+  }, []);
 
-  const handleNewConnection = useCallback((connection: MediaConnection) => {
-    activeConnectionRef.current = connection;
-
-    connection.on('stream', async (stream) => {
-      console.debug('media connection stream', connection.peer);
-      const audio = audioRef.current!;
-      audio.srcObject = stream;
-      setIsOtherUserConnected(true);
-      setOtherUserName(connection.peer);
-      setIsPlaybackBlocked(!(await playMediaElement(audio)));
-    });
-    connection.on('close', () => {
-      activeConnectionRef.current = null;
-
-      if (audioRef.current) {
-        audioRef.current.srcObject = null;
-      }
-      console.debug('media connection closed', connection.peer);
-      setIsOtherUserConnected(false);
-      setOtherUserName(null);
-    });
-    connection.on('error', (err) => {
-      captureException(new Error(`Media connection error: ${err.message}`), {
-        extra: { ...err },
-      });
-      activeConnectionRef.current = null;
-
-      if (audioRef.current) {
-        audioRef.current.srcObject = null;
-      }
-      console.debug('media connection error', connection.peer);
-      setIsOtherUserConnected(false);
-      setOtherUserName(null);
-    });
+  const handleRemoteStreamEnd = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.srcObject = null;
+    }
   }, []);
 
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [isPlaybackBlocked, setIsPlaybackBlocked] = useState(false);
   const [mediaErrorKind, setMediaErrorKind] = useState<EMediaErrorKind | null>(null);
   const [isMediaRequestPaused, setIsMediaRequestPaused] = useState(false);
+  const [hasLiveAudioTrack, setHasLiveAudioTrack] = useState(false);
+
+  const {
+    activeConnectionRef,
+    remotePeerId: otherUserName,
+    isActiveInAnotherTab,
+    activateInThisTab,
+  } = useMediaCall({
+    pagePrefix: PAGE_PREFIX,
+    currentUsername,
+    hostUsername,
+    mediaStream,
+    onRemoteStream: handleRemoteStream,
+    onRemoteStreamEnd: handleRemoteStreamEnd,
+  });
 
   const [isMicrophoneEnabled, setIsMicrophoneEnabled] = useState(
     () => localStorage.getItem(ELocalStorageKey.MicrophoneEnabled) !== 'false'
@@ -101,6 +89,12 @@ export const PeerAudio: FC = () => {
       // включила бы звук в обход кнопки мьюта.
       if (kind === 'audio') track.enabled = isMicrophoneEnabledRef.current;
 
+      if (kind === 'audio') {
+        track.addEventListener('ended', () => {
+          if (localStream.getTracks().includes(track)) setHasLiveAudioTrack(false);
+        });
+      }
+
       const connection = activeConnectionRef.current;
       if (connection) {
         const sender = connection.peerConnection.getSenders()?.find((s: RTCRtpSender) => s.track?.kind === kind);
@@ -117,7 +111,7 @@ export const PeerAudio: FC = () => {
       }
       localStream.addTrack(track);
     },
-    [localStream]
+    [localStream, activeConnectionRef]
   );
 
   useEffect(
@@ -128,101 +122,18 @@ export const PeerAudio: FC = () => {
   );
 
   useEffect(() => {
-    if (!mediaStream) return;
+    if (!isActiveInAnotherTab) return;
 
-    let recreateInterval: number | null = null;
-    const startRecreate = () => {
-      if (recreateInterval) return;
-      recreateInterval = window.setInterval(() => {
-        if (currentPeer) return;
-        console.debug('Trying to recreate peer');
-        currentPeer = createPeer();
-      }, 1000);
-    };
-    const stopRecreate = () => {
-      if (!recreateInterval) return;
-      clearInterval(recreateInterval);
-      recreateInterval = null;
-    };
-
-    let currentPeer: Peer | null = null;
-    let isCleaned = false;
-
-    const failPeer = (peer: Peer) => {
-      if (isCleaned) return;
-      setPeer(null);
-      try {
-        peer.destroy();
-      } catch {
-        //
-      }
-      currentPeer = null;
-      startRecreate();
-    };
-
-    const createPeer = () => {
-      const peer = new Peer(getPeerId(PAGE_PREFIX, currentUsername), {
-        host: import.meta.env.VITE_PEERJS_SERVER_HOST,
-        port: Number(import.meta.env.VITE_PEERJS_SERVER_PORT),
-        secure: true,
-        config: getRTCConfig(),
-      });
-
-      peer.on('open', () => {
-        console.debug('peer opened', peer.id);
-        setPeer(peer);
-        stopRecreate();
-      });
-
-      peer.on('call', (connection) => {
-        console.debug('connection received', connection.peer);
-        connection.answer(mediaStream);
-        handleNewConnection(connection);
-      });
-
-      peer.on('error', (error) => {
-        captureException(new Error(`Сonnection error: ${error.message}`), {
-          extra: { ...error },
-        });
-        console.debug('error', error);
-        failPeer(peer);
-      });
-
-      peer.on('disconnected', (connectionId) => {
-        console.debug('disconnected', connectionId);
-        failPeer(peer);
-      });
-
-      peer.on('close', () => {
-        console.debug('closed');
-        failPeer(peer);
-      });
-
-      window.addEventListener('beforeunload', () => {
-        peer.destroy();
-        setPeer(null);
-      });
-
-      return peer;
-    };
-
-    currentPeer = createPeer();
-
-    return () => {
-      isCleaned = true;
-      stopRecreate();
-      try {
-        currentPeer?.destroy();
-      } catch {
-        //
-      }
-      currentPeer = null;
-      setPeer(null);
-    };
-  }, [currentUsername, mediaStream, handleNewConnection]);
+    for (const track of localStream.getTracks()) {
+      localStream.removeTrack(track);
+      track.stop();
+    }
+    setMediaStream(null);
+    setHasLiveAudioTrack(false);
+  }, [isActiveInAnotherTab, localStream]);
 
   useEffect(() => {
-    if (isMediaRequestPaused) return;
+    if (isMediaRequestPaused || hasLiveAudioTrack || isActiveInAnotherTab) return;
 
     let isCleaned = false;
     let isRunning = false;
@@ -266,6 +177,7 @@ export const PeerAudio: FC = () => {
         await applyTrack(audioTrack);
 
         setMediaStream(localStream);
+        setHasLiveAudioTrack(true);
       } finally {
         isRunning = false;
       }
@@ -279,7 +191,7 @@ export const PeerAudio: FC = () => {
       isCleaned = true;
       window.clearInterval(interval);
     };
-  }, [applyTrack, localStream, isMediaRequestPaused]);
+  }, [applyTrack, localStream, isMediaRequestPaused, hasLiveAudioTrack, isActiveInAnotherTab]);
 
   useEffect(() => {
     if (!mediaStream) return;
@@ -308,6 +220,7 @@ export const PeerAudio: FC = () => {
   }, []);
 
   const { inputs: audioInputDevices, outputs: audioOutputDevices } = useAudioDevices(mediaStream !== null);
+  const isAudioOutputDeviceAvailable = audioOutputDevices.some((device) => device.deviceId === audioOutputDeviceId);
 
   useEffect(() => {
     if (!audioInputDeviceId || !mediaStream) return;
@@ -350,7 +263,7 @@ export const PeerAudio: FC = () => {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio?.setSinkId) return;
-    if (!audioOutputDeviceId) return;
+    if (!audioOutputDeviceId || !isAudioOutputDeviceAvailable) return;
 
     const setId = async () => {
       try {
@@ -366,32 +279,7 @@ export const PeerAudio: FC = () => {
     };
 
     setId();
-  }, [audioOutputDeviceId]);
-
-  useEffect(() => {
-    if (!peer || !mediaStream) return;
-    if (currentUsername === hostUsername) return;
-    if (isOtherUserConnected) return;
-
-    const connectionId = getPeerId(PAGE_PREFIX, hostUsername);
-
-    const callHost = () => {
-      if (!peer.open) return;
-      const connection: MediaConnection | undefined = peer.call(connectionId, mediaStream);
-      if (!connection) return;
-
-      window.clearInterval(interval);
-      handleNewConnection(connection);
-      console.debug('connection created', connection.peer);
-    };
-
-    const interval = window.setInterval(callHost, 1000);
-    callHost();
-
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, [peer, mediaStream, hostUsername, currentUsername, handleNewConnection, isOtherUserConnected]);
+  }, [audioOutputDeviceId, isAudioOutputDeviceAvailable]);
 
   const mediaErrorMessage = mediaErrorKind ? getMediaErrorMessage(mediaErrorKind, EMediaKind.audio) : null;
 
@@ -402,91 +290,119 @@ export const PeerAudio: FC = () => {
 
   return (
     <Stack direction="column" flexGrow={1} gap={2} height="100%" position="relative">
-      <audio ref={audioRef} autoPlay playsInline />
+      <audio data-testid={ETestId.REMOTE_MEDIA} ref={audioRef} autoPlay playsInline />
 
-      {mediaErrorMessage ? (
-        <Stack direction="column" flexGrow={1} gap={4} alignItems="center" justifyContent="center" padding={2}>
-          <Stack direction="row" justifyContent="center" width="100%">
-            <Card sx={{ padding: 4, flexBasis: 500 }}>
-              <Stack direction="column" gap={2}>
-                <Typography variant="h6" textAlign="center">
-                  {mediaErrorMessage.title}
-                </Typography>
-                <Typography variant="body2" textAlign="center">
-                  {mediaErrorMessage.description}
-                </Typography>
-                {mediaErrorMessage.isRetriable && (
-                  <Button
-                    variant="contained"
-                    size="large"
-                    onClick={() => {
-                      setMediaErrorKind(null);
-                      setIsMediaRequestPaused(false);
-                    }}
-                  >
-                    Повторить
-                  </Button>
-                )}
-              </Stack>
-            </Card>
-          </Stack>
-        </Stack>
-      ) : isOtherUserConnected ? (
-        <Stack direction="column" flexGrow={1} gap={4} alignItems="center" justifyContent="center" padding={2}>
-          <Typography variant="h5" textAlign="center">
-            Аудиозвонок идёт
-          </Typography>
-          {otherUserName && (
-            <Typography variant="body1">Собеседник: {getUsernameFromPeerId(PAGE_PREFIX, otherUserName)}</Typography>
-          )}
-          {isPlaybackBlocked && (
-            <Button
-              variant="contained"
-              size="large"
-              onClick={async () => {
-                const audio = audioRef.current;
-                if (!audio) return;
-                setIsPlaybackBlocked(!(await playMediaElement(audio)));
-              }}
-            >
-              Нажмите, чтобы слышать собеседника
-            </Button>
-          )}
-        </Stack>
-      ) : (
-        <Stack direction="column" flexGrow={1} gap={4} alignItems="center" justifyContent="center" padding={2}>
-          {currentUsername === hostUsername ? (
+      {match({ isActiveInAnotherTab, mediaErrorMessage, otherUserName })
+        .with({ isActiveInAnotherTab: true }, () => (
+          <Stack direction="column" flexGrow={1} gap={4} alignItems="center" justifyContent="center" padding={2}>
             <Stack direction="row" justifyContent="center" width="100%">
-              <Card sx={{ padding: 4, flexBasis: 500 }}>
+              <Card data-testid={ETestId.ACTIVE_IN_ANOTHER_TAB} sx={{ padding: 4, flexBasis: 500 }}>
                 <Stack direction="column" gap={2}>
-                  <Typography variant="body2" textAlign="center" textOverflow="ellipsis">
-                    {window.location.href}
+                  <Typography variant="h6" textAlign="center">
+                    Звонок открыт в другой вкладке
                   </Typography>
-                  <Button
-                    variant="contained"
-                    size="large"
-                    onClick={() => {
-                      copy(window.location.href);
-                    }}
-                  >
-                    Скопировать ссылку
+                  <Button variant="contained" size="large" onClick={activateInThisTab}>
+                    Продолжить здесь
                   </Button>
-                  <Typography variant="body2" textAlign="center">
-                    Нажмите скопировать ссылку и поделитесь ею с собеседником
-                  </Typography>
-                  <Typography variant="body2" textAlign="center">
-                    Затем дождитесь его подключения здесь
-                  </Typography>
                 </Stack>
               </Card>
             </Stack>
-          ) : (
-            <Typography variant="body1" textAlign="center">
-              Ждём пока кто-нибудь подключится...
+          </Stack>
+        ))
+        .with({ mediaErrorMessage: P.nonNullable }, ({ mediaErrorMessage }) => (
+          <Stack direction="column" flexGrow={1} gap={4} alignItems="center" justifyContent="center" padding={2}>
+            <Stack direction="row" justifyContent="center" width="100%">
+              <Card data-testid={ETestId.MEDIA_ERROR} sx={{ padding: 4, flexBasis: 500 }}>
+                <Stack direction="column" gap={2}>
+                  <Typography variant="h6" textAlign="center">
+                    {mediaErrorMessage.title}
+                  </Typography>
+                  <Typography variant="body2" textAlign="center">
+                    {mediaErrorMessage.description}
+                  </Typography>
+                  {mediaErrorMessage.isRetriable && (
+                    <Button
+                      variant="contained"
+                      size="large"
+                      onClick={() => {
+                        setMediaErrorKind(null);
+                        setIsMediaRequestPaused(false);
+                      }}
+                    >
+                      Повторить
+                    </Button>
+                  )}
+                </Stack>
+              </Card>
+            </Stack>
+          </Stack>
+        ))
+        .with({ otherUserName: P.string }, ({ otherUserName }) => (
+          <Stack
+            data-testid={ETestId.CALL_IN_PROGRESS}
+            direction="column"
+            flexGrow={1}
+            gap={4}
+            alignItems="center"
+            justifyContent="center"
+            padding={2}
+          >
+            <Typography variant="h5" textAlign="center">
+              Аудиозвонок идёт
             </Typography>
-          )}
-        </Stack>
-      )}
+            <Typography data-testid={ETestId.REMOTE_USERNAME} variant="body1">
+              Собеседник: {getUsernameFromPeerId(PAGE_PREFIX, otherUserName)}
+            </Typography>
+            {isPlaybackBlocked && (
+              <Button
+                variant="contained"
+                size="large"
+                onClick={async () => {
+                  const audio = audioRef.current;
+                  if (!audio) return;
+                  setIsPlaybackBlocked(!(await playMediaElement(audio)));
+                }}
+              >
+                Нажмите, чтобы слышать собеседника
+              </Button>
+            )}
+          </Stack>
+        ))
+        .with({ otherUserName: null }, () => (
+          <Stack direction="column" flexGrow={1} gap={4} alignItems="center" justifyContent="center" padding={2}>
+            {currentUsername === hostUsername ? (
+              <Stack direction="row" justifyContent="center" width="100%">
+                <Card data-testid={ETestId.HOST_INVITE} sx={{ padding: 4, flexBasis: 500 }}>
+                  <Stack direction="column" gap={2}>
+                    <Typography variant="body2" textAlign="center" textOverflow="ellipsis">
+                      {window.location.href}
+                    </Typography>
+                    <Button
+                      variant="contained"
+                      size="large"
+                      onClick={() => {
+                        copy(window.location.href);
+                      }}
+                    >
+                      Скопировать ссылку
+                    </Button>
+                    <Typography variant="body2" textAlign="center">
+                      Нажмите скопировать ссылку и поделитесь ею с собеседником
+                    </Typography>
+                    <Typography variant="body2" textAlign="center">
+                      Затем дождитесь его подключения здесь
+                    </Typography>
+                  </Stack>
+                </Card>
+              </Stack>
+            ) : (
+              <Typography data-testid={ETestId.WAITING_FOR_HOST} variant="body1" textAlign="center">
+                Ждём пока кто-нибудь подключится...
+              </Typography>
+            )}
+          </Stack>
+        ))
+        .exhaustive()}
 
       <Stack direction="column" alignItems="center" gap={1} paddingBottom={4}>
         <Button

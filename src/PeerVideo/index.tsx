@@ -1,16 +1,15 @@
+import { ETestId } from '@app/constant/testIds';
 import { ELocalStorageKey } from '@app/core/localStorage/constants';
 import { EMediaErrorKind, EMediaKind } from '@app/core/media/enums';
 import { getMediaErrorKind, isMediaErrorFatal } from '@app/core/media/getMediaErrorKind';
 import { getMediaErrorMessage } from '@app/core/media/getMediaErrorMessage';
 import { getUserMedia } from '@app/core/media/getUserMedia';
 import { playMediaElement } from '@app/core/media/playMediaElement';
-import { getPeerId } from '@app/core/peer/getPeerId';
-import { getRTCConfig } from '@app/core/peer/getRTCConfig';
+import { useMediaCall } from '@app/core/peer/useMediaCall';
 import { FlipCameraIos } from '@mui/icons-material';
 import { Button, Card, IconButton, Stack, Typography } from '@mui/material';
 import { captureException } from '@sentry/react';
 import copy from 'copy-to-clipboard';
-import Peer, { MediaConnection } from 'peerjs';
 import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { v7 as uuid } from 'uuid';
@@ -29,49 +28,36 @@ export const PeerVideo: FC = () => {
     return randomUsername;
   }, []);
 
-  const [peer, setPeer] = useState<Peer | null>(null);
-
-  const [isOtherUserConnected, setIsOtherUserConnected] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const loopbackVideoRef = useRef<HTMLVideoElement>(null);
 
-  const activeConnectionRef = useRef<MediaConnection | null>(null);
+  const handleRemoteStream = useCallback(async (stream: MediaStream) => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.srcObject = stream;
+    const isPlaying = await playMediaElement(video);
+    if (video.srcObject !== stream) return;
+    setIsPlaybackBlocked(!isPlaying);
+  }, []);
 
-  const handleNewConnection = useCallback((connection: MediaConnection) => {
-    activeConnectionRef.current = connection;
-
-    connection.on('stream', async (stream) => {
-      console.debug('media connection stream', connection.peer);
-      const video = videoRef.current!;
-      video.srcObject = stream;
-      setIsOtherUserConnected(true);
-      setIsPlaybackBlocked(!(await playMediaElement(video)));
-    });
-    connection.on('close', () => {
-      activeConnectionRef.current = null;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
-      console.debug('media connection closed', connection.peer);
-      setIsOtherUserConnected(false);
-    });
-    connection.on('error', (err) => {
-      captureException(new Error(`Media connection error: ${err.message}`), {
-        extra: { ...err },
-      });
-      activeConnectionRef.current = null;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
-      console.debug('media connection error', connection.peer);
-      setIsOtherUserConnected(false);
-    });
+  const handleRemoteStreamEnd = useCallback(() => {
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
   }, []);
 
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
+
+  const { activeConnectionRef, remotePeerId, isActiveInAnotherTab, activateInThisTab } = useMediaCall({
+    pagePrefix: PAGE_PREFIX,
+    currentUsername,
+    hostUsername,
+    mediaStream,
+    onRemoteStream: handleRemoteStream,
+    onRemoteStreamEnd: handleRemoteStreamEnd,
+  });
+  const isOtherUserConnected = remotePeerId !== null;
 
   const localStream = useMemo(() => new MediaStream(), []);
 
@@ -95,7 +81,7 @@ export const PeerVideo: FC = () => {
       }
       localStream.addTrack(track);
     },
-    [localStream]
+    [localStream, activeConnectionRef]
   );
 
   useEffect(
@@ -105,100 +91,6 @@ export const PeerVideo: FC = () => {
     [localStream]
   );
 
-  useEffect(() => {
-    if (!mediaStream) return;
-
-    let recreateInterval: number | null = null;
-    const startRecreate = () => {
-      if (recreateInterval) return;
-      recreateInterval = window.setInterval(() => {
-        if (currentPeer) return;
-        console.debug('Trying to recreate peer');
-        currentPeer = createPeer();
-      }, 1000);
-    };
-    const stopRecreate = () => {
-      if (!recreateInterval) return;
-      clearInterval(recreateInterval);
-      recreateInterval = null;
-    };
-
-    let currentPeer: Peer | null = null;
-    let isCleaned = false;
-
-    const failPeer = (peer: Peer) => {
-      if (isCleaned) return;
-      setPeer(null);
-      try {
-        peer.destroy();
-      } catch {
-        //
-      }
-      currentPeer = null;
-      startRecreate();
-    };
-
-    const createPeer = () => {
-      const peer = new Peer(getPeerId(PAGE_PREFIX, currentUsername), {
-        host: import.meta.env.VITE_PEERJS_SERVER_HOST,
-        port: Number(import.meta.env.VITE_PEERJS_SERVER_PORT),
-        secure: true,
-        config: getRTCConfig(),
-      });
-
-      peer.on('open', () => {
-        console.debug('peer opened', peer.id);
-        setPeer(peer);
-        stopRecreate();
-      });
-
-      peer.on('call', (connection) => {
-        console.debug('connection received', connection.peer);
-        connection.answer(mediaStream);
-        handleNewConnection(connection);
-      });
-
-      peer.on('error', (error) => {
-        captureException(new Error(`Сonnection error: ${error.message}`), {
-          extra: { ...error },
-        });
-        console.debug('error', error);
-        failPeer(peer);
-      });
-
-      peer.on('disconnected', (connectionId) => {
-        console.debug('disconnected', connectionId);
-        failPeer(peer);
-      });
-
-      peer.on('close', () => {
-        console.debug('closed');
-        failPeer(peer);
-      });
-
-      window.addEventListener('beforeunload', () => {
-        peer.destroy();
-        setPeer(null);
-      });
-
-      return peer;
-    };
-
-    currentPeer = createPeer();
-
-    return () => {
-      isCleaned = true;
-      stopRecreate();
-      try {
-        currentPeer?.destroy();
-      } catch {
-        //
-      }
-      currentPeer = null;
-      setPeer(null);
-    };
-  }, [currentUsername, mediaStream, handleNewConnection]);
-
   const [isPlaybackBlocked, setIsPlaybackBlocked] = useState(false);
   const [mediaErrorKind, setMediaErrorKind] = useState<EMediaErrorKind | null>(null);
   const [isMediaRequestPaused, setIsMediaRequestPaused] = useState(false);
@@ -206,7 +98,17 @@ export const PeerVideo: FC = () => {
   const [facingMode, setFacingMode] = useState('user');
 
   useEffect(() => {
-    if (isMediaRequestPaused) return;
+    if (!isActiveInAnotherTab) return;
+
+    for (const track of localStream.getTracks()) {
+      localStream.removeTrack(track);
+      track.stop();
+    }
+    setMediaStream(null);
+  }, [isActiveInAnotherTab, localStream]);
+
+  useEffect(() => {
+    if (isMediaRequestPaused || isActiveInAnotherTab) return;
 
     let isCleaned = false;
     let isRunning = false;
@@ -278,32 +180,7 @@ export const PeerVideo: FC = () => {
       isCleaned = true;
       window.clearInterval(interval);
     };
-  }, [facingMode, applyTrack, localStream, isMediaRequestPaused]);
-
-  useEffect(() => {
-    if (!peer || !mediaStream) return;
-    if (currentUsername === hostUsername) return;
-    if (isOtherUserConnected) return;
-
-    const connectionId = getPeerId(PAGE_PREFIX, hostUsername);
-
-    const callHost = () => {
-      if (!peer.open) return;
-      const connection: MediaConnection | undefined = peer.call(connectionId, mediaStream);
-      if (!connection) return;
-
-      window.clearInterval(interval);
-      handleNewConnection(connection);
-      console.debug('connection created', connection.peer);
-    };
-
-    const interval = window.setInterval(callHost, 1000);
-    callHost();
-
-    return () => {
-      window.clearInterval(interval);
-    };
-  }, [peer, mediaStream, hostUsername, currentUsername, handleNewConnection, isOtherUserConnected]);
+  }, [facingMode, applyTrack, localStream, isMediaRequestPaused, isActiveInAnotherTab]);
 
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(0);
@@ -341,7 +218,7 @@ export const PeerVideo: FC = () => {
   return (
     <Stack direction="column" flexGrow={1} gap={2} height="100%" position="relative">
       <Stack direction="column" width="100%" height="100%" ref={containerRef} position="absolute" zIndex={1}>
-        <video ref={videoRef} autoPlay playsInline style={{ width, height }} />
+        <video data-testid={ETestId.REMOTE_MEDIA} ref={videoRef} autoPlay playsInline style={{ width, height }} />
         <video
           ref={loopbackVideoRef}
           autoPlay
@@ -377,7 +254,7 @@ export const PeerVideo: FC = () => {
           padding={2}
         >
           <Stack direction="row" justifyContent="center" width="100%">
-            <Card sx={{ padding: 4, flexBasis: 500 }}>
+            <Card data-testid={ETestId.HOST_INVITE} sx={{ padding: 4, flexBasis: 500 }}>
               <Stack direction="column" gap={2}>
                 <Typography variant="body2" textAlign="center" textOverflow="ellipsis">
                   {window.location.href}
@@ -414,7 +291,7 @@ export const PeerVideo: FC = () => {
           padding={2}
         >
           <Stack direction="row" justifyContent="center" width="100%">
-            <Card sx={{ padding: 4, flexBasis: 500 }}>
+            <Card data-testid={ETestId.MEDIA_ERROR} sx={{ padding: 4, flexBasis: 500 }}>
               <Stack direction="column" gap={2}>
                 <Typography variant="h6" textAlign="center">
                   {mediaErrorMessage.title}
@@ -434,6 +311,31 @@ export const PeerVideo: FC = () => {
                     Повторить
                   </Button>
                 )}
+              </Stack>
+            </Card>
+          </Stack>
+        </Stack>
+      )}
+
+      {isActiveInAnotherTab && (
+        <Stack
+          direction="column"
+          flexGrow={1}
+          gap={4}
+          alignItems="center"
+          justifyContent="center"
+          zIndex={4}
+          padding={2}
+        >
+          <Stack direction="row" justifyContent="center" width="100%">
+            <Card data-testid={ETestId.ACTIVE_IN_ANOTHER_TAB} sx={{ padding: 4, flexBasis: 500 }}>
+              <Stack direction="column" gap={2}>
+                <Typography variant="h6" textAlign="center">
+                  Звонок открыт в другой вкладке
+                </Typography>
+                <Button variant="contained" size="large" onClick={activateInThisTab}>
+                  Продолжить здесь
+                </Button>
               </Stack>
             </Card>
           </Stack>

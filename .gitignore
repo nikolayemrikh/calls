@@ -44,3 +44,7 @@ lerna-debug.log*
 
 .env.tokens
 
+
+# Playwright
+/test-results
+/playwright-report
