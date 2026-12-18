@@ -1,15 +1,13 @@
 import { SettingsDialog } from '@app/components/SettingsDialog';
 import { ETestId } from '@app/constant/testIds';
 import { ELocalStorageKey } from '@app/core/localStorage/constants';
-import { EMediaErrorKind, EMediaKind } from '@app/core/media/enums';
-import { getDefaultAudioOutputDeviceId } from '@app/core/media/getDefaultAudioOutputDeviceId';
-import { getMediaErrorKind, isMediaErrorFatal } from '@app/core/media/getMediaErrorKind';
-import { getMediaErrorMessage } from '@app/core/media/getMediaErrorMessage';
-import { getUserMedia } from '@app/core/media/getUserMedia';
 import { playMediaElement } from '@app/core/media/playMediaElement';
-import { useAudioDevices } from '@app/core/media/useAudioDevices';
+import { useLocalAudio } from '@app/core/media/useLocalAudio';
+import { getPeerId } from '@app/core/peer/getPeerId';
 import { getUsernameFromPeerId } from '@app/core/peer/getUsernameFromPeerId';
 import { useMediaCall } from '@app/core/peer/useMediaCall';
+import { useSentAudioTrack } from '@app/core/peer/useSentAudioTrack';
+import { useTabClaim } from '@app/core/peer/useTabClaim';
 import { Mic, MicOff, Settings } from '@mui/icons-material';
 import { Button, Card, Stack, Typography } from '@mui/material';
 import { captureException } from '@sentry/react';
@@ -34,6 +32,7 @@ export const PeerAudio: FC = () => {
   }, []);
 
   const audioRef = useRef<HTMLAudioElement>(null);
+  const [isPlaybackBlocked, setIsPlaybackBlocked] = useState(false);
 
   const handleRemoteStream = useCallback(async (stream: MediaStream) => {
     const audio = audioRef.current;
@@ -50,243 +49,47 @@ export const PeerAudio: FC = () => {
     }
   }, []);
 
-  const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
-  const [isPlaybackBlocked, setIsPlaybackBlocked] = useState(false);
-  const [mediaErrorKind, setMediaErrorKind] = useState<EMediaErrorKind | null>(null);
-  const [isMediaRequestPaused, setIsMediaRequestPaused] = useState(false);
-  const [hasLiveAudioTrack, setHasLiveAudioTrack] = useState(false);
+  const { isActiveInAnotherTab, activateInThisTab } = useTabClaim(getPeerId(PAGE_PREFIX, currentUsername));
 
-  const {
-    activeConnectionRef,
-    remotePeerId: otherUserName,
-    isActiveInAnotherTab,
-    activateInThisTab,
-  } = useMediaCall({
+  const localAudio = useLocalAudio(!isActiveInAnotherTab);
+  const { mediaStream, mediaErrorMessage, audioSinkId, forgetAudioOutputDevice } = localAudio;
+
+  const { activeConnectionRef, remotePeerId: otherUserName } = useMediaCall({
     pagePrefix: PAGE_PREFIX,
     currentUsername,
     hostUsername,
     mediaStream,
+    isEnabled: !isActiveInAnotherTab,
     onRemoteStream: handleRemoteStream,
     onRemoteStreamEnd: handleRemoteStreamEnd,
   });
 
-  const [isMicrophoneEnabled, setIsMicrophoneEnabled] = useState(
-    () => localStorage.getItem(ELocalStorageKey.MicrophoneEnabled) !== 'false'
-  );
-  const isMicrophoneEnabledRef = useRef(isMicrophoneEnabled);
-
-  useEffect(() => {
-    isMicrophoneEnabledRef.current = isMicrophoneEnabled;
-  }, [isMicrophoneEnabled]);
-
-  const localStream = useMemo(() => new MediaStream(), []);
-
-  const applyTrack = useCallback(
-    async (track: MediaStreamTrack) => {
-      const { kind } = track;
-
-      // Свежий трек всегда приходит с enabled === true, так что смена микрофона
-      // включила бы звук в обход кнопки мьюта.
-      if (kind === 'audio') track.enabled = isMicrophoneEnabledRef.current;
-
-      if (kind === 'audio') {
-        track.addEventListener('ended', () => {
-          if (localStream.getTracks().includes(track)) setHasLiveAudioTrack(false);
-        });
-      }
-
-      const connection = activeConnectionRef.current;
-      if (connection) {
-        const sender = connection.peerConnection.getSenders()?.find((s: RTCRtpSender) => s.track?.kind === kind);
-        if (sender) {
-          console.debug(`Replacing ${kind} track...`);
-          await sender.replaceTrack(track);
-        }
-      }
-
-      for (const previousTrack of localStream.getTracks()) {
-        if (previousTrack.kind !== kind || previousTrack === track) continue;
-        localStream.removeTrack(previousTrack);
-        previousTrack.stop();
-      }
-      localStream.addTrack(track);
-    },
-    [localStream, activeConnectionRef]
+  const getConnections = useCallback(
+    () => (activeConnectionRef.current ? [activeConnectionRef.current] : []),
+    [activeConnectionRef]
   );
 
-  useEffect(
-    () => () => {
-      localStream.getTracks().forEach((track) => track.stop());
-    },
-    [localStream]
-  );
-
-  useEffect(() => {
-    if (!isActiveInAnotherTab) return;
-
-    for (const track of localStream.getTracks()) {
-      localStream.removeTrack(track);
-      track.stop();
-    }
-    setMediaStream(null);
-    setHasLiveAudioTrack(false);
-  }, [isActiveInAnotherTab, localStream]);
-
-  useEffect(() => {
-    if (isMediaRequestPaused || hasLiveAudioTrack || isActiveInAnotherTab) return;
-
-    let isCleaned = false;
-    let isRunning = false;
-    let isDone = false;
-
-    const requestMedia = async () => {
-      if (isCleaned || isRunning || isDone) return;
-      try {
-        isRunning = true;
-
-        let ms: MediaStream;
-        try {
-          ms = await getUserMedia({
-            video: false,
-            audio: true,
-          });
-        } catch (error) {
-          const kind = getMediaErrorKind(error);
-          setMediaErrorKind(kind);
-
-          if (!isMediaErrorFatal(kind)) return;
-
-          isDone = true;
-          setIsMediaRequestPaused(true);
-          captureException(new Error(`getUserMedia failed: ${kind}`), {
-            extra: { kind, userAgent: navigator.userAgent },
-          });
-          return;
-        }
-
-        const audioTrack = ms.getAudioTracks()[0];
-        if (isCleaned || !audioTrack) {
-          ms.getTracks().forEach((track) => track.stop());
-          return;
-        }
-
-        isDone = true;
-        window.clearInterval(interval);
-        setMediaErrorKind(null);
-
-        await applyTrack(audioTrack);
-
-        setMediaStream(localStream);
-        setHasLiveAudioTrack(true);
-      } finally {
-        isRunning = false;
-      }
-    };
-
-    requestMedia();
-
-    const interval = window.setInterval(requestMedia, 1000);
-
-    return () => {
-      isCleaned = true;
-      window.clearInterval(interval);
-    };
-  }, [applyTrack, localStream, isMediaRequestPaused, hasLiveAudioTrack, isActiveInAnotherTab]);
-
-  useEffect(() => {
-    if (!mediaStream) return;
-
-    for (const track of mediaStream.getAudioTracks()) {
-      track.enabled = isMicrophoneEnabled;
-    }
-  }, [mediaStream, isMicrophoneEnabled]);
+  useSentAudioTrack(localAudio.audioTrack, getConnections);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [audioInputDeviceId, setAudioInputDeviceId] = useState<string | null>(() =>
-    localStorage.getItem(ELocalStorageKey.AudioInputDeviceId)
-  );
-  const [audioOutputDeviceId, setAudioOutputDeviceId] = useState<string | null>(() =>
-    localStorage.getItem(ELocalStorageKey.AudioOutputDeviceId)
-  );
-
-  const handleAudioInputDeviceIdChange = useCallback((deviceId: string) => {
-    localStorage.setItem(ELocalStorageKey.AudioInputDeviceId, deviceId);
-    setAudioInputDeviceId(deviceId);
-  }, []);
-
-  const handleAudioOutputDeviceIdChange = useCallback((deviceId: string) => {
-    localStorage.setItem(ELocalStorageKey.AudioOutputDeviceId, deviceId);
-    setAudioOutputDeviceId(deviceId);
-  }, []);
-
-  const { inputs: audioInputDevices, outputs: audioOutputDevices } = useAudioDevices(mediaStream !== null);
-  const isAudioOutputDeviceAvailable = audioOutputDevices.some((device) => device.deviceId === audioOutputDeviceId);
-
-  useEffect(() => {
-    if (!audioInputDeviceId || !mediaStream) return;
-
-    const currentTrack = mediaStream.getAudioTracks()[0];
-    if (currentTrack?.getSettings().deviceId === audioInputDeviceId) return;
-
-    let isCleaned = false;
-
-    const applyDevice = async () => {
-      let ms: MediaStream;
-      try {
-        ms = await getUserMedia({ video: false, audio: { deviceId: { exact: audioInputDeviceId } } });
-      } catch (error) {
-        captureException(new Error(`Failed to switch microphone: ${getMediaErrorKind(error)}`), {
-          extra: { deviceId: audioInputDeviceId },
-        });
-        // Сохранённого микрофона может уже не быть — забываем его, чтобы остаться на устройстве по умолчанию.
-        localStorage.removeItem(ELocalStorageKey.AudioInputDeviceId);
-        if (!isCleaned) setAudioInputDeviceId(null);
-        return;
-      }
-
-      const track = ms.getAudioTracks()[0];
-      if (isCleaned || !track) {
-        for (const acquiredTrack of ms.getTracks()) acquiredTrack.stop();
-        return;
-      }
-
-      await applyTrack(track);
-    };
-
-    applyDevice();
-
-    return () => {
-      isCleaned = true;
-    };
-  }, [audioInputDeviceId, mediaStream, applyTrack]);
 
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio?.setSinkId) return;
-    if (!audioOutputDeviceId || !isAudioOutputDeviceAvailable) return;
+    if (!audio?.setSinkId || !audioSinkId) return;
 
     const setId = async () => {
       try {
-        await audio.setSinkId(audioOutputDeviceId);
+        await audio.setSinkId(audioSinkId);
       } catch (error) {
         captureException(new Error(`Failed to set audio output device: ${String(error)}`), {
-          extra: { deviceId: audioOutputDeviceId },
+          extra: { deviceId: audioSinkId },
         });
-        // Сохранённый динамик мог исчезнуть — откатываемся на устройство по умолчанию.
-        localStorage.removeItem(ELocalStorageKey.AudioOutputDeviceId);
-        setAudioOutputDeviceId(null);
+        forgetAudioOutputDevice();
       }
     };
 
     setId();
-  }, [audioOutputDeviceId, isAudioOutputDeviceAvailable]);
-
-  const mediaErrorMessage = mediaErrorKind ? getMediaErrorMessage(mediaErrorKind, EMediaKind.audio) : null;
-
-  const currentAudioInputDeviceId =
-    audioInputDeviceId || mediaStream?.getAudioTracks()[0]?.getSettings().deviceId || null;
-
-  const currentAudioOutputDeviceId = audioOutputDeviceId ?? getDefaultAudioOutputDeviceId(audioOutputDevices);
+  }, [audioSinkId, forgetAudioOutputDevice]);
 
   return (
     <Stack direction="column" flexGrow={1} gap={2} height="100%" position="relative">
@@ -321,14 +124,7 @@ export const PeerAudio: FC = () => {
                     {mediaErrorMessage.description}
                   </Typography>
                   {mediaErrorMessage.isRetriable && (
-                    <Button
-                      variant="contained"
-                      size="large"
-                      onClick={() => {
-                        setMediaErrorKind(null);
-                        setIsMediaRequestPaused(false);
-                      }}
-                    >
+                    <Button variant="contained" size="large" onClick={localAudio.retryMediaRequest}>
                       Повторить
                     </Button>
                   )}
@@ -405,21 +201,25 @@ export const PeerAudio: FC = () => {
         .exhaustive()}
 
       <Stack direction="column" alignItems="center" gap={1} paddingBottom={4}>
-        <Button
-          disabled={!mediaStream}
-          variant={isMicrophoneEnabled ? 'contained' : 'outlined'}
-          onClick={() => {
-            setIsMicrophoneEnabled((c) => {
-              const next = !c;
-              localStorage.setItem(ELocalStorageKey.MicrophoneEnabled, String(next));
-              return next;
-            });
-          }}
-          startIcon={isMicrophoneEnabled ? <Mic /> : <MicOff />}
-        >
-          {isMicrophoneEnabled ? 'Микрофон включён' : 'Микрофон выключен'}
-        </Button>
-        <Typography variant="body2" textAlign="center"></Typography>
+        {localAudio.isMicrophoneEnabled ? (
+          <Button
+            disabled={!mediaStream}
+            variant="contained"
+            onClick={localAudio.disableMicrophone}
+            startIcon={<Mic />}
+          >
+            Микрофон включён
+          </Button>
+        ) : (
+          <Button
+            disabled={!mediaStream}
+            variant="outlined"
+            onClick={localAudio.enableMicrophone}
+            startIcon={<MicOff />}
+          >
+            Микрофон выключен
+          </Button>
+        )}
         <Button
           startIcon={<Settings />}
           onClick={() => {
@@ -435,12 +235,12 @@ export const PeerAudio: FC = () => {
         onClose={() => {
           setIsSettingsOpen(false);
         }}
-        audioInputDevices={audioInputDevices}
-        audioOutputDevices={audioOutputDevices}
-        audioInputDeviceId={currentAudioInputDeviceId}
-        onAudioInputDeviceIdChange={handleAudioInputDeviceIdChange}
-        audioOutputDeviceId={currentAudioOutputDeviceId}
-        onAudioOutputDeviceIdChange={handleAudioOutputDeviceIdChange}
+        audioInputDevices={localAudio.audioInputDevices}
+        audioOutputDevices={localAudio.audioOutputDevices}
+        audioInputDeviceId={localAudio.currentAudioInputDeviceId}
+        onAudioInputDeviceIdChange={localAudio.changeAudioInputDeviceId}
+        audioOutputDeviceId={localAudio.currentAudioOutputDeviceId}
+        onAudioOutputDeviceIdChange={localAudio.changeAudioOutputDeviceId}
       />
     </Stack>
   );

@@ -6,4 +6,6 @@ export const ETestId = {
   ACTIVE_IN_ANOTHER_TAB: 'active-in-another-tab',
   REMOTE_MEDIA: 'remote-media',
   MEDIA_ERROR: 'media-error',
+  PARTY_MEMBER: 'party-member',
+  PARTY_MEMBER_STATUS: 'party-member-status',
 } as const;

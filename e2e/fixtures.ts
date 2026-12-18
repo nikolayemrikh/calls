@@ -30,12 +30,69 @@ export class User {
   ) {}
 
   async open(hostName: string) {
+    return this.openPath(`${this.callRoute}/${hostName}`);
+  }
+
+  async openParty(members: User[] = []) {
+    const searchParams = new URLSearchParams(members.map((member) => ['member', member.name]));
+    return this.openPath(members.length > 0 ? `/audio_party?${searchParams}` : '/audio_party');
+  }
+
+  private async openPath(path: string) {
     this.page = await this.context.newPage();
     this.page.on('console', (message) => {
       if (process.env.E2E_DEBUG) console.debug(`[${this.name}] ${message.text()}`);
     });
-    await this.page.goto(`${this.callRoute}/${hostName}`);
+    await this.page.goto(path);
     return this.page;
+  }
+
+  partyMember(member: User) {
+    return this.page.getByTestId(ETestId.PARTY_MEMBER).filter({ hasText: member.name });
+  }
+
+  async expectPartyMemberConnected(member: User) {
+    await expect(this.partyMember(member).getByTestId(ETestId.PARTY_MEMBER_STATUS)).toHaveText('подключён', {
+      timeout: RECOVERY_TIMEOUT,
+    });
+  }
+
+  async expectPartyMemberDisconnected(member: User) {
+    await expect(this.partyMember(member).getByTestId(ETestId.PARTY_MEMBER_STATUS)).toHaveText('не подключён', {
+      timeout: RECOVERY_TIMEOUT,
+    });
+  }
+
+  async addPartyMember(member: User) {
+    await this.page.getByLabel('Юзернейм участника').fill(member.name);
+    await this.page.getByRole('button', { name: 'Добавить' }).click();
+    await expect(this.partyMember(member)).toBeVisible();
+  }
+
+  async removePartyMember(member: User) {
+    await this.page.getByRole('button', { name: `Удалить ${member.name}` }).click();
+    await expect(this.partyMember(member)).toHaveCount(0);
+  }
+
+  liveRemoteAudioCount() {
+    return this.page
+      .getByTestId(ETestId.REMOTE_MEDIA)
+      .evaluateAll(
+        (elements) =>
+          elements.filter(
+            (element) =>
+              element instanceof HTMLMediaElement &&
+              element.srcObject instanceof MediaStream &&
+              element.srcObject.getAudioTracks().some((track) => track.readyState === 'live')
+          ).length
+      );
+  }
+
+  async expectReceivingAudioFrom(count: number) {
+    await expect.poll(() => this.connectedPeerConnections(), { timeout: RECOVERY_TIMEOUT }).toHaveLength(count);
+    await expect.poll(() => this.liveRemoteAudioCount(), { timeout: RECOVERY_TIMEOUT }).toBe(count);
+    const before = await this.bytesReceived('audio');
+    await expect.poll(() => this.bytesReceived('audio'), { intervals: [500] }).toBeGreaterThan(before);
   }
 
   async reload() {
@@ -199,7 +256,9 @@ const disposeUser = async (user: User) => {
   await user.proxy.stop();
 };
 
-export const test = base.extend<{ callRoute: string; host: User; guest: User }>({
+type TPartyUsers = [User, User, User];
+
+export const test = base.extend<{ callRoute: string; host: User; guest: User; party: TPartyUsers }>({
   callRoute: ['/audio_call', { option: true }],
   host: async ({ playwright, browserName, launchOptions, baseURL, permissions, callRoute }, use, testInfo) => {
     const user = await createUser({
@@ -226,6 +285,25 @@ export const test = base.extend<{ callRoute: string; host: User; guest: User }>(
     });
     await use(user);
     await disposeUser(user);
+  },
+  party: async ({ playwright, browserName, launchOptions, baseURL, permissions, callRoute }, use, testInfo) => {
+    const createPartyUser = (role: string) =>
+      createUser({
+        browserType: playwright[browserName],
+        launchOptions,
+        baseURL,
+        permissions,
+        userDataDir: testInfo.outputPath(`profile-${role}`),
+        role,
+        callRoute,
+      });
+    const users: TPartyUsers = await Promise.all([
+      createPartyUser('party1'),
+      createPartyUser('party2'),
+      createPartyUser('party3'),
+    ]);
+    await use(users);
+    await Promise.all(users.map(disposeUser));
   },
 });
 
@@ -270,4 +348,19 @@ export const expectRecoversAfterMediaDrop = async (dropper: User, other: User, k
   await other.expectConnected();
   await dropper.expectReceiving(kind);
   await other.expectReceiving(kind);
+};
+
+export const openFullParty = async (party: TPartyUsers) => {
+  for (const user of party) {
+    await user.openParty(party.filter((member) => member !== user));
+  }
+};
+
+export const expectFullPartyConnected = async (party: User[]) => {
+  for (const user of party) {
+    for (const member of party) {
+      if (member !== user) await user.expectPartyMemberConnected(member);
+    }
+  }
+  for (const user of party) await user.expectReceivingAudioFrom(party.length - 1);
 };

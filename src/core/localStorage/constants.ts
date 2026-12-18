@@ -11,4 +11,5 @@ export const ELocalStorageKey = {
   AudioInputDeviceId: 'audio_input_device_id',
   AudioOutputDeviceId: 'audio_output_device_id',
   PeerToken: 'peer_token',
+  AudioPartyMembers: 'audio_party_members',
 } as const;

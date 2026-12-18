@@ -5,7 +5,7 @@ import { ELocalStorageKey } from '@app/core/localStorage/constants';
 import {} from '@app/core/peer/types';
 import { Button, Card, Stack, TextField, Typography } from '@mui/material';
 import { FC, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { match } from 'ts-pattern';
 
 export const PeerLobby: FC = () => {
@@ -109,6 +109,10 @@ export const PeerLobby: FC = () => {
                 }}
               >
                 Создать аудиозвонок
+              </Button>
+
+              <Button variant="outlined" disabled={!username} component={Link} to={routes.audio_party}>
+                Войти в тусу
               </Button>
             </Stack>
           </Card>

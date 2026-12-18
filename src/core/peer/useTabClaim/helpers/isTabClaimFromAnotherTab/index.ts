@@ -1,4 +1,4 @@
-import { TAB_CLAIM_MESSAGE_TYPE } from '../../constants';
+import { TAB_CLAIM_MESSAGE_TYPE } from '@app/core/peer/constants';
 
 export const isTabClaimFromAnotherTab = (message: unknown, tabId: string): boolean =>
   typeof message === 'object' &&

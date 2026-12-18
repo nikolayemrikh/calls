@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
+import { TAB_CLAIM_MESSAGE_TYPE } from '@app/core/peer/constants';
 import { isTabClaimFromAnotherTab } from '.';
-import { TAB_CLAIM_MESSAGE_TYPE } from '../../constants';
 
 describe('isTabClaimFromAnotherTab', () => {
   describe('when another tab takes the call', () => {

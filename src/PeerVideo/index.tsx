@@ -5,7 +5,9 @@ import { getMediaErrorKind, isMediaErrorFatal } from '@app/core/media/getMediaEr
 import { getMediaErrorMessage } from '@app/core/media/getMediaErrorMessage';
 import { getUserMedia } from '@app/core/media/getUserMedia';
 import { playMediaElement } from '@app/core/media/playMediaElement';
+import { getPeerId } from '@app/core/peer/getPeerId';
 import { useMediaCall } from '@app/core/peer/useMediaCall';
+import { useTabClaim } from '@app/core/peer/useTabClaim';
 import { FlipCameraIos } from '@mui/icons-material';
 import { Button, Card, IconButton, Stack, Typography } from '@mui/material';
 import { captureException } from '@sentry/react';
@@ -49,11 +51,14 @@ export const PeerVideo: FC = () => {
 
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
 
-  const { activeConnectionRef, remotePeerId, isActiveInAnotherTab, activateInThisTab } = useMediaCall({
+  const { isActiveInAnotherTab, activateInThisTab } = useTabClaim(getPeerId(PAGE_PREFIX, currentUsername));
+
+  const { activeConnectionRef, remotePeerId } = useMediaCall({
     pagePrefix: PAGE_PREFIX,
     currentUsername,
     hostUsername,
     mediaStream,
+    isEnabled: !isActiveInAnotherTab,
     onRemoteStream: handleRemoteStream,
     onRemoteStreamEnd: handleRemoteStreamEnd,
   });
